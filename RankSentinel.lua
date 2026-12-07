@@ -41,8 +41,18 @@ if not addon.Version or string.match(addon.Version, 'project') then addon.Versio
 
 addon._commPrefix = string.upper(addonName)
 
+-- Abilities that are never reported, whatever the generated AbilityData files contain.
+-- Kept in code so it survives regenerating AbilityData from the spreadsheet.
+local EXCLUDED_SPELLS = {
+    -- Shadow Bolt (all ranks): lower ranks are commonly used on purpose
+    686, 695, 705, 1088, 1106, 7641, 11659, 11660, 11661, 25307, 27209, 47808, 47809
+}
+
 function addon:OnInitialize()
     self.L = LibStub("AceLocale-3.0"):GetLocale(addonName)
+
+    -- AbilityData is loaded after this file, so apply the exclusions once everything is available
+    if self.AbilityData then for _, spellID in ipairs(EXCLUDED_SPELLS) do self.AbilityData[spellID] = nil end end
 
     local defaults = {
         profile = {
