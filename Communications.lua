@@ -11,6 +11,7 @@ local GetSpellName = _G.C_Spell and _G.C_Spell.GetSpellName
 local GetPreferredPlaySettings = _G.C_AccountServices and _G.C_AccountServices.GetPreferredPlaySettings
 local After = _G.C_Timer.After
 local wipe = _G.wipe
+local isSecret = _G.issecretvalue or function() return false end
 
 local prefix = string.upper(addonName)
 
@@ -193,7 +194,6 @@ end
 
 function addon.comms:ShouldWhisper()
     if addon.playerName ~= self.cluster.lead then return false end
-    if addon.InterfaceVersion >= 16000 and addon.InterfaceVersion < 17000 then return false end
 
     local profile = addon.db.profile
     return profile.enable and profile.whisper and profile.isLatestVersion and UnitInBattleground("player") == nil
@@ -243,6 +243,16 @@ function addon.comms:BuildNotification(spellID, sourceGUID, sourceUID, sourceNam
     return message, contactName, fmt('%s (Rank %d)', spellLink, rank)
 end
 
+-- Forever characters have a first and last name: whispers need the full name, but unit lookups by
+-- name may only know the first. A secret (unknown) result must not be tested, so it counts as false.
+local function isInCombat(name)
+    for _, unit in ipairs({name, name:match("^(%S+) ")}) do
+        local inCombat = UnitAffectingCombat(unit)
+        if not isSecret(inCombat) and inCombat then return true end
+    end
+    return false
+end
+
 function addon.comms:ProcessQueuedNotifications()
     local queue = addon.session.Queue
     if #queue == 0 or InCombatLockdown() or UnitIsDeadOrGhost("player") then return end
@@ -256,10 +266,15 @@ function addon.comms:ProcessQueuedNotifications()
         if notification.target == addon.playerName then
             addon:PrintMessage(notification.message)
         elseif shouldWhisper then
-            if UnitAffectingCombat(notification.target) then
+            if isInCombat(notification.target) then
                 retry[#retry + 1] = notification
             else
-                SendChatMessage(notification.message, "WHISPER", nil, notification.target)
+                -- One failed whisper must not stop the rest of the queue, or re-send it later
+                local ok, err = pcall(SendChatMessage, notification.message, "WHISPER", nil, notification.target)
+                if addon.db.profile.debug then
+                    addon:PrintMessage("Whisper to %s %s", notification.target,
+                                       ok and "sent" or ("failed: " .. tostring(err)))
+                end
             end
         elseif not addon.db.profile.quietMode then
             if isLead then

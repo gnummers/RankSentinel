@@ -18,8 +18,17 @@ addon.playerName = UnitName("player")
 
 if not addon.Version or string.match(addon.Version, 'project') then addon.Version = 'v9.9.9' end
 
+-- Abilities that are never reported, whatever the generated data files contain
+local excludedSpells = {
+    -- Shadow Bolt (all ranks): lower ranks are commonly used on purpose
+    686, 695, 705, 1088, 1106, 7641, 11659, 11660, 11661, 25307, 27209, 47808, 47809
+}
+
 function addon:OnInitialize()
     self.L = LibStub("AceLocale-3.0"):GetLocale(addonName)
+
+    -- The data files load after this one, so apply the exclusions here
+    for _, spellID in ipairs(excludedSpells) do self.AbilityData[spellID] = nil end
 
     local defaults = {
         profile = {
@@ -362,10 +371,7 @@ function addon:BuildOptionsPanel()
                 type = "toggle",
                 width = optionsWidth,
                 order = 1.2,
-                disabled = function()
-                    return (self.InterfaceVersion >= 16000 and self.InterfaceVersion < 17000)
-                        or not self.db.profile.isLatestVersion
-                end
+                disabled = function() return not self.db.profile.isLatestVersion end
             },
             whisperLanguage = {
                 name = "Whisper language",
