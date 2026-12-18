@@ -28,9 +28,11 @@ locale\ruRU.lua
 
 RankSentinel.lua
 
-AbilityData\TBC.lua [AllowLoadGameType tbc]
-AbilityData\Classic.lua [AllowLoadGameType vanilla, camelot]
+data\Classic.lua [AllowLoadGameType vanilla]
+data\Forever.lua [AllowLoadGameType camelot]
+data\TBC.lua [AllowLoadGameType tbc]
+data\Wrath.lua [AllowLoadGameType wrath]
 
-Cluster.lua
-Cache.lua
-Utilities.lua
+Communications.lua
+Parser.lua
+ActionBars.lua

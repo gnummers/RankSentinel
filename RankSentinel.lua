@@ -2,48 +2,24 @@ local addonName, RankSentinel = ...
 
 local addon = LibStub("AceAddon-3.0"):NewAddon(RankSentinel, addonName, "AceEvent-3.0", "AceComm-3.0")
 
-local fmt, after, unpack = string.format, C_Timer.After, unpack
-local UnitInBattleground, CombatLogGetCurrentEventInfo = _G.UnitInBattleground, _G.CombatLogGetCurrentEventInfo
-local UnitIsEnemy, UnitLevel, UnitIsUnit = _G.UnitIsEnemy, _G.UnitLevel, _G.UnitIsUnit
--- These may be missing on newer clients (WoW Forever), so fall back to harmless stubs
-local HasFullControl = _G.HasFullControl or function() return true end
-local UnitIsPossessed = _G.UnitIsPossessed or function() return false end
-local UnitIsCharmed = _G.UnitIsCharmed or function() return false end
-local issecretvalue = _G.issecretvalue or function() return false end
-local strmatch = string.match
-
--- truthiness of a value that may be secret: a secret (unknown) value counts as false and is never
--- boolean-tested (which would raise an error)
-local function IsTrue(value)
-    if issecretvalue(value) then return false end
-    return value and true or false
-end
+local fmt = string.format
 local tinsert = table.insert
-
--- WoW Forever (Interface 16001) does not expose the combat log to addons
--- (CombatLogGetCurrentEventInfo is nil), so casts are detected via UNIT_SPELLCAST_SUCCEEDED instead.
-addon.UseUnitEvents = CombatLogGetCurrentEventInfo == nil
-local GetAddOnMetadata = C_AddOns and C_AddOns.GetAddOnMetadata or _G.GetAddOnMetadata
-
-local bit_band = _G.bit.band
-local COMBATLOG_OBJECT_AFFILIATION_MINE = _G.COMBATLOG_OBJECT_AFFILIATION_MINE or 0x00000001
-local COMBATLOG_OBJECT_AFFILIATION_PARTY = _G.COMBATLOG_OBJECT_AFFILIATION_PARTY or 0x00000002
-local COMBATLOG_OBJECT_AFFILIATION_RAID = _G.COMBATLOG_OBJECT_AFFILIATION_RAID or 0x00000004
-local COMBATLOG_FILTER_GROUP = _G.bit.bor(COMBATLOG_OBJECT_AFFILIATION_MINE, COMBATLOG_OBJECT_AFFILIATION_PARTY, COMBATLOG_OBJECT_AFFILIATION_RAID)
+local GetAddOnMetadata = _G.C_AddOns and _G.C_AddOns.GetAddOnMetadata or _G.GetAddOnMetadata
+local UnitExists, UnitGUID, UnitName = _G.UnitExists, _G.UnitGUID, _G.UnitName
+local isSecret = _G.issecretvalue or function() return false end
 
 addon.Version = GetAddOnMetadata(addonName, "Version")
+addon.InterfaceVersion = select(4, GetBuildInfo())
 addon.MaxLevel = _G.GetMaxPlayerLevel()
+addon.MessageFormat = "|cFFFFFF00%s|r: |cFF00FF00%s|r"
 
 addon.playerGUID = UnitGUID("player")
 addon.playerName = UnitName("player")
 
 if not addon.Version or string.match(addon.Version, 'project') then addon.Version = 'v9.9.9' end
 
-addon._commPrefix = string.upper(addonName)
-
--- Abilities that are never reported, whatever the generated AbilityData files contain.
--- Kept in code so it survives regenerating AbilityData from the spreadsheet.
-local EXCLUDED_SPELLS = {
+-- Abilities that are never reported, whatever the generated data files contain
+local excludedSpells = {
     -- Shadow Bolt (all ranks): lower ranks are commonly used on purpose
     686, 695, 705, 1088, 1106, 7641, 11659, 11660, 11661, 25307, 27209, 47808, 47809
 }
@@ -51,13 +27,16 @@ local EXCLUDED_SPELLS = {
 function addon:OnInitialize()
     self.L = LibStub("AceLocale-3.0"):GetLocale(addonName)
 
-    -- AbilityData is loaded after this file, so apply the exclusions once everything is available
-    if self.AbilityData then for _, spellID in ipairs(EXCLUDED_SPELLS) do self.AbilityData[spellID] = nil end end
+    -- The data files load after this one, so apply the exclusions here
+    for _, spellID in ipairs(excludedSpells) do self.AbilityData[spellID] = nil end
 
     local defaults = {
         profile = {
             enable = true,
             whisper = true,
+            whisperLanguage = "auto",
+            scanActionBars = true,
+            notifyTrainerSpells = true,
             debug = false,
             announcedSpells = {},
             ignoredPlayers = {},
@@ -84,32 +63,14 @@ function addon:OnEnable()
     self:InitializeSession()
     self:BuildOptionsPanel()
 
-    self:RegisterComm(self._commPrefix)
+    self.comms:Setup()
 
     if not self.db.profile.isLatestVersion then
         self:PrintMessage(self.L["Utilities"]["Outdated"])
-        self.db.profile.enabled = false
         return
     end
 
-    if not addon.cleuParser then -- re-use if someone did /disable /enable
-        addon.cleuParser = CreateFrame("Frame")
-        addon.cleuParser.OnEvent = function(frame, event, ...)
-            addon.COMBAT_LOG_EVENT_UNFILTERED(addon, event, ...) -- make sure we get a proper 'self'
-        end
-        addon.cleuParser:SetScript("OnEvent", addon.cleuParser.OnEvent)
-    end
-    if addon.UseUnitEvents then
-        self:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
-        self:RegisterEvent("UNIT_AURA")
-        after(3, function() self:PollDamageMeter(true) end)
-        if not self.meterTicker then
-            self.meterTicker = C_Timer.NewTicker(15, function() addon:PollDamageMeter() end)
-        end
-    else
-        addon.cleuParser:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-    end
-    self:RegisterEvent("PLAYER_ENTERING_WORLD")
+    self.parser:Setup()
 
     self:RegisterEvent("PLAYER_REGEN_ENABLED", function()
         if self.settingsPending then
@@ -119,19 +80,9 @@ function addon:OnEnable()
             _G.Settings.OpenToCategory(category.ID)
         end
 
-        after(5, function() self:ProcessQueuedNotifications() end)
-        if addon.UseUnitEvents then after(2, function() self:PollDamageMeter() end) end
+        self.parser.damageMeter:Poll()
+        self.comms:ScheduleQueueProcessing()
     end)
-
-    self:RegisterEvent("PLAYER_UNGHOST", function(...) after(5, function() self:ProcessQueuedNotifications() end) end)
-
-    self:RegisterEvent("PLAYER_ALIVE", function(...) after(5, function() self:ProcessQueuedNotifications() end) end)
-
-    self:RegisterEvent("GROUP_LEFT")
-    self:RegisterEvent("GROUP_JOINED")
-    self:RegisterEvent("GROUP_ROSTER_UPDATE")
-
-    self:ResetLead()
 
     if not self.db.profile.quietMode then
         self:PrintMessage("Loaded %s", self.Version)
@@ -145,384 +96,13 @@ function addon:OnEnable()
     end
 end
 
-function addon:COMBAT_LOG_EVENT_UNFILTERED(event, ...)
-    if not self.db.profile.enable then return end
-    if UnitInBattleground("player") ~= nil then return end
-
-    local _, subevent, _, sourceGUID, sourceName, sourceFlags, _, _, destName, _, _, spellID, spellName =
-        CombatLogGetCurrentEventInfo()
-
-    -- bail out early for trivial cases (lookups before function calls, wide checks to narrow)
-    if subevent ~= "SPELL_CAST_SUCCESS" then return end
-    if not sourceName then return end
-
-    if bit_band(sourceFlags, COMBATLOG_FILTER_GROUP) == 0 then return end
-
-    self:ProcessCast(sourceGUID, sourceName, sourceName, destName, spellID, spellName)
-end
-
--- Matches the unit tokens of the player, group members and their pets
-local function IsGroupUnit(unit)
-    if unit == "player" or unit == "pet" then return true end
-    return strmatch(unit, "^party%d+$") or strmatch(unit, "^partypet%d+$") or strmatch(unit, "^raid%d+$") or
-               strmatch(unit, "^raidpet%d+$")
-end
-
--- Used when the combat log isn't available to addons (WoW Forever)
-function addon:UNIT_SPELLCAST_SUCCEEDED(event, unit, castGUID, spellID)
-    if not self.db.profile.enable then return end
-
-    local debug = self.db.profile.debug
-    local unitIsString = type(unit) == "string" and not issecretvalue(unit)
-
-    if not unitIsString then return end
-
-    -- A cast GUID is "Cast-<type>-<server>-<instance>-<zone>-<spellID>-<castUID>": when the spell ID
-    -- is secret (other players on Forever), try to recover it from the cast GUID instead
-    local fromCastGUID
-    if (not spellID or issecretvalue(spellID)) and type(castGUID) == "string" and not issecretvalue(castGUID) then
-        local id = strmatch(castGUID, "^Cast%-%d+%-%d+%-%d+%-%d+%-(%d+)%-")
-        if id then
-            spellID, fromCastGUID = tonumber(id), true
-        end
-    end
-
-    if debug and unit ~= "player" and IsGroupUnit(unit) then
-        self:PrintMessage("Cast %s: spellID %s, castGUID %s%s", unit,
-                          (spellID and not issecretvalue(spellID)) and tostring(spellID) or "<secret>",
-                          issecretvalue(castGUID) and "<secret>" or tostring(castGUID),
-                          fromCastGUID and " (spell ID read from castGUID)" or "")
-    end
-
-    if not spellID or issecretvalue(spellID) then return end
-    if not self.AbilityData[spellID] then return end
-    if not IsGroupUnit(unit) then return end
-    if UnitInBattleground("player") ~= nil then return end
-
-    local sourceGUID, sourceName = UnitGUID(unit), UnitName(unit)
-    if not sourceGUID or not sourceName or issecretvalue(sourceGUID) or issecretvalue(sourceName) then
-        if debug then self:PrintMessage("Dropped %s cast: GUID/name unavailable or secret", unit) end
-        return
-    end
-
-    local spellName = C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(spellID) or tostring(spellID)
-
-    -- the target of the cast is not provided by this event
-    self:ProcessCast(sourceGUID, sourceName, unit, nil, spellID, spellName)
-end
-
--- Forever hides other players' cast spell IDs (secret values), but the IDs of the auras they
--- receive stay readable. Buff/debuff ranks are therefore detected through UNIT_AURA.
-function addon:UNIT_AURA(event, unit, updateInfo)
-    if not self.db.profile.enable then return end
-    if type(unit) ~= "string" or issecretvalue(unit) then return end
-    -- check the unit first: nameplate/enemy updates carry secret fields that error when read
-    if not IsGroupUnit(unit) then return end
-    if type(updateInfo) ~= "table" or issecretvalue(updateInfo) then return end
-
-    local isFull = updateInfo.isFullUpdate
-    if issecretvalue(isFull) or isFull then return end
-
-    local added, updated = updateInfo.addedAuras, updateInfo.updatedAuraInstanceIDs
-    if issecretvalue(added) then added = nil end
-    if issecretvalue(updated) then updated = nil end
-
-    local getByInstance = C_UnitAuras and C_UnitAuras.GetAuraDataByAuraInstanceID
-
-    local function check(aura, kind)
-        if type(aura) ~= "table" then return end
-
-        local spellID, casterUnit = aura.spellId, aura.sourceUnit
-        if not spellID or issecretvalue(spellID) or not self.AbilityData[spellID] then return end
-        if not casterUnit or issecretvalue(casterUnit) or type(casterUnit) ~= "string" then return end
-        if not IsGroupUnit(casterUnit) then return end
-
-        -- own casts are handled by UNIT_SPELLCAST_SUCCEEDED, where the spell ID is readable
-        if IsTrue(UnitIsUnit(casterUnit, "player")) then return end
-
-        local sourceGUID, sourceName = UnitGUID(casterUnit), UnitName(casterUnit)
-        if not sourceGUID or not sourceName or issecretvalue(sourceGUID) or issecretvalue(sourceName) then return end
-
-        if self.db.profile.debug then
-            self:PrintMessage("Aura %d (%s) on %s from %s", spellID, kind, unit, sourceName)
-        end
-
-        local spellName = C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(spellID) or tostring(spellID)
-
-        self:ProcessCast(sourceGUID, sourceName, casterUnit, nil, spellID, spellName)
-    end
-
-    if added then for _, aura in ipairs(added) do check(aura, "added") end end
-
-    if getByInstance and updated then
-        for _, id in ipairs(updated) do check(getByInstance(unit, id), "refreshed") end
-    end
-end
-
--- `unit` is anything UnitLevel & co accept (unit token or name)
-function addon:ProcessCast(sourceGUID, sourceName, unit, destName, spellID, spellName)
-    if not self.AbilityData[spellID] then return end
-    if self.db.profile.ignoredPlayers[sourceGUID] then return end
-    -- These can return secret booleans for other players on Forever; testing one raises an error,
-    -- so a secret (unknown) result is treated as "not true" and the cast is still checked
-    if IsTrue(UnitIsPossessed(unit)) then return end
-    if IsTrue(UnitIsCharmed(unit)) then return end
-    if sourceGUID == self.playerGUID then
-        local fullControl = HasFullControl()
-        if not issecretvalue(fullControl) and not fullControl then return end
-    end
-    if IsTrue(UnitIsEnemy("player", unit)) then return end
-
-    local castLevel = UnitLevel(unit)
-    if not castLevel or issecretvalue(castLevel) or castLevel <= 0 then return end
-    if self.db.profile.onlyMaxLevel and castLevel < addon.MaxLevel then return end
-
-    local uid = self:GetUID(sourceGUID)
-
-    -- Remember the whisperable (full) name for this player
-    if sourceGUID ~= self.playerGUID then
-        self.session.FullNames = self.session.FullNames or {}
-        if not self.session.FullNames[sourceName] or self.session.FullNames[sourceName] == sourceName then
-            self.session.FullNames[sourceName] = self:ResolveFullName(unit, sourceGUID, sourceName)
-        end
-    end
-
-    -- Only notify once per ability group
-    local abilityGroupIndex = fmt("%s-%d", uid, addon.AbilityData[spellID].AbilityGroup)
-    if self.session.PlayerGroupsNotified[abilityGroupIndex] ~= nil and not self.db.profile.debug then return end
-
-    local targetLevel = destName and UnitLevel(destName) or 0
-    local isMax, nextRankLevel = self:IsMaxRank(spellID, castLevel, targetLevel)
-    if isMax or not nextRankLevel or nextRankLevel <= 0 then return end
-
-    if not self.session.PlayerLevelCache[uid] then
-        self.session.PlayerLevelCache[uid] = castLevel
-    elseif castLevel > self.session.PlayerLevelCache[uid] then
-        -- If downrank, don't notify on a new level up this session
-        return
-    end
-
-    local playerSpellIndex = fmt("%s-%s-%s", uid, castLevel, spellID)
-    if self.db.profile.announcedSpells[playerSpellIndex] ~= nil and not self.db.profile.debug then return end
-
-    -- Disabled for Classic/TBC, restore for Wrath
-    -- if petOwner then
-    --     self:UpdateSessionReport(playerSpellIndex, fmt("%s (%s)", sourceName, petOwner.OwnerName), spellName, spellID)
-    -- else
-    self:UpdateSessionReport(playerSpellIndex, sourceName, spellName, spellID)
-    -- end
-
-    local notification, target, ability = self:BuildNotification(spellID, sourceGUID, sourceName, nextRankLevel,
-                                                                 petOwner)
-
-    self:QueueNotification(notification, target, ability)
-
-    self:RecordNotification(self.playerName, playerSpellIndex)
-
-    self.session.PlayerGroupsNotified[abilityGroupIndex] = true
-end
-
--- Finds the party/raid unit token for a (full or first) character name, excluding the player
-function addon:FindGroupUnitByName(name)
-    local function matches(unit)
-        local exists = UnitExists(unit)
-        if not issecretvalue(exists) and not exists then return false end
-        local short = UnitName(unit)
-        if not short or issecretvalue(short) then return false end
-        local full = GetUnitName and GetUnitName(unit, true)
-        if full and not issecretvalue(full) and full == name then return true end
-        return short == name or strmatch(name, "^(%S+)") == short
-    end
-
-    if IsInRaid() then
-        for i = 1, GetNumGroupMembers() do
-            local unit = "raid" .. i
-            if not IsTrue(UnitIsUnit(unit, "player")) and matches(unit) then return unit end
-        end
-    else
-        for i = 1, GetNumSubgroupMembers() do
-            local unit = "party" .. i
-            if matches(unit) then return unit end
-        end
-    end
-end
-
--- WoW Forever hides other players' cast spell IDs, but Blizzard's built-in damage meter lists each
--- group member's damage/healing spells with readable spell IDs. Poll it to catch the spells the
--- UNIT_AURA path cannot see (damage, heals and other instant spells that leave no buff).
--- `baselineOnly` records the current meter totals without reporting anything, so spells that were
--- cast before the addon started watching (or that merely remain listed in the session) are not
--- mistaken for new casts. Afterwards a spell is only processed when its total changed.
-function addon:PollDamageMeter(baselineOnly)
-    if not self.db.profile.enable or not self.UseUnitEvents then return end
-    if not (C_DamageMeter and Enum and Enum.DamageMeterSessionType and Enum.DamageMeterType) then return end
-    if not IsInGroup() or UnitInBattleground("player") ~= nil then
-        -- when a group forms later, its first read must be a baseline, not a burst of "new" casts
-        self.meterNeedsBaseline = true
-        return
-    end
-    if self.meterNeedsBaseline then
-        baselineOnly = true
-        self.meterNeedsBaseline = nil
-    end
-
-    local debug = self.db.profile.debug
-    local sessionType = Enum.DamageMeterSessionType.Current
-    self.meterSeen = self.meterSeen or {}
-
-    for _, dmType in ipairs({Enum.DamageMeterType.DamageDone, Enum.DamageMeterType.HealingDone}) do
-        local ok, session = pcall(C_DamageMeter.GetCombatSessionFromType, sessionType, dmType)
-        local sources = ok and type(session) == "table" and not issecretvalue(session) and session.combatSources
-
-        if type(sources) == "table" and not issecretvalue(sources) then
-            for _, source in ipairs(sources) do
-                local name = type(source) == "table" and not issecretvalue(source) and source.name
-                if type(name) == "string" and not issecretvalue(name) then
-                    local unit = self:FindGroupUnitByName(name)
-
-                    if unit then
-                        local ok2, detail = pcall(C_DamageMeter.GetCombatSessionSourceFromType, sessionType, dmType,
-                                                  source.sourceGUID)
-                        local spells = ok2 and type(detail) == "table" and not issecretvalue(detail) and
-                                           detail.combatSpells
-
-                        if type(spells) == "table" and not issecretvalue(spells) then
-                            local guid = UnitGUID(unit)
-
-                            for _, spell in ipairs(spells) do
-                                local spellID = type(spell) == "table" and not issecretvalue(spell) and spell.spellID
-
-                                local isNew = true
-                                if spellID and not issecretvalue(spellID) and guid and not issecretvalue(guid) then
-                                    local total = spell.totalAmount
-                                    if type(total) == "number" and not issecretvalue(total) then
-                                        local key = guid .. "-" .. spellID
-                                        isNew = self.meterSeen[key] ~= total
-                                        self.meterSeen[key] = total
-                                    end
-                                    if baselineOnly then isNew = false end
-                                end
-
-                                if not isNew then
-                                    -- unchanged since the last read: already seen, not a new cast
-                                elseif spellID and not issecretvalue(spellID) and self.AbilityData[spellID] and guid and
-                                    not issecretvalue(guid) then
-                                    if debug then
-                                        self:PrintMessage("Meter: %s cast %d", name, spellID)
-                                    end
-
-                                    local spellName = C_Spell and C_Spell.GetSpellName and
-                                                          C_Spell.GetSpellName(spellID) or tostring(spellID)
-
-                                    self:ProcessCast(guid, UnitName(unit), unit, nil, spellID, spellName)
-                                elseif debug and spellID and issecretvalue(spellID) then
-                                    self:PrintMessage("Meter: %s spell ID is secret", name)
-                                end
-                            end
-                        elseif debug then
-                            self:PrintMessage("Meter: no readable spells for %s (%s)", name, ok2 and "secret/empty" or
-                                                  tostring(detail))
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
-
--- Prints what this client exposes that could replace the combat log (run /ranksentinel probe)
-function addon:ProbeForever()
-    local function keys(t)
-        local out = {}
-        for k in pairs(t) do out[#out + 1] = tostring(k) end
-        table.sort(out)
-        return table.concat(out, ", ")
-    end
-
-    self:PrintMessage("Probe: build %s, project %s, combat log %s", tostring(select(4, GetBuildInfo())),
-                      tostring(_G.WOW_PROJECT_ID), addon.UseUnitEvents and "unavailable" or "available")
-
-    if C_DamageMeter then
-        self:PrintMessage("C_DamageMeter functions: %s", keys(C_DamageMeter))
-    else
-        self:PrintMessage("C_DamageMeter: not present")
-    end
-
-    if Enum and Enum.DamageMeterType then
-        self:PrintMessage("Enum.DamageMeterType: %s", keys(Enum.DamageMeterType))
-    end
-    if Enum and Enum.DamageMeterSessionType then
-        self:PrintMessage("Enum.DamageMeterSessionType: %s", keys(Enum.DamageMeterSessionType))
-    end
-
-    if C_DamageMeter and C_DamageMeter.IsDamageMeterAvailable then
-        local ok, available, reason = pcall(C_DamageMeter.IsDamageMeterAvailable)
-        self:PrintMessage("IsDamageMeterAvailable: %s %s %s", tostring(ok), tostring(available), tostring(reason))
-    end
-end
-
--- Dumps the structure (and whether values are secret) of the built-in damage meter data
-function addon:ProbeDamageMeter()
-    if not (C_DamageMeter and Enum and Enum.DamageMeterSessionType and Enum.DamageMeterType) then
-        self:PrintMessage("Probe meter: C_DamageMeter not available")
-        return
-    end
-
-    local function show(label, v, depth)
-        if issecretvalue(v) then
-            self:PrintMessage("%s = <secret %s>", label, type(v))
-        elseif type(v) == "table" then
-            local n = 0
-            for _ in pairs(v) do n = n + 1 end
-            self:PrintMessage("%s = table (%d entries)", label, n)
-            if depth > 0 then
-                local shown = 0
-                for k, val in pairs(v) do
-                    shown = shown + 1
-                    if shown > 8 then break end
-                    show(label .. "." .. tostring(k), val, depth - 1)
-                end
-            end
-        else
-            self:PrintMessage("%s = %s", label, tostring(v))
-        end
-    end
-
-    for _, dmType in ipairs({"DamageDone", "HealingDone"}) do
-        local ok, session = pcall(C_DamageMeter.GetCombatSessionFromType, Enum.DamageMeterSessionType.Overall,
-                                  Enum.DamageMeterType[dmType])
-        if not ok then
-            self:PrintMessage("%s: error %s", dmType, tostring(session))
-        else
-            show(dmType, session, 1)
-
-            local sources = type(session) == "table" and not issecretvalue(session) and session.combatSources
-            local first = sources and not issecretvalue(sources) and sources[1]
-            if first and not issecretvalue(first) then
-                show(dmType .. " source1", first, 1)
-
-                local guid = first.sourceGUID
-                local ok2, detail = pcall(C_DamageMeter.GetCombatSessionSourceFromType,
-                                          Enum.DamageMeterSessionType.Overall, Enum.DamageMeterType[dmType], guid)
-                if ok2 then
-                    show(dmType .. " detail", detail, 2)
-                    local spells = type(detail) == "table" and not issecretvalue(detail) and detail.combatSpells
-                    if spells and not issecretvalue(spells) and spells[1] then
-                        show(dmType .. " spell1", spells[1], 1)
-                    end
-                else
-                    self:PrintMessage("%s detail: error %s", dmType, tostring(detail))
-                end
-            end
-        end
-    end
-end
-
 function addon:ChatCommand(cmd)
     local msg = string.lower(cmd)
 
     if msg == "reset" then
         self.db:ResetProfile()
+        self.parser:Setup()
+        self.actionBars:Setup(self.db.profile.scanActionBars)
         self:PrintMessage(self.L["ChatCommand"].Reset)
     elseif msg == "count" then
         self:PrintMessage(self.L["ChatCommand"].Count.Spells, self:CountCache(self.db.profile.announcedSpells))
@@ -537,14 +117,16 @@ function addon:ChatCommand(cmd)
         self:PrintMessage("%s = %s", self.L["Whisper"], tostring(self.db.profile.whisper))
     elseif msg == "enable" then
         self.db.profile.enable = not self.db.profile.enable
+        self.parser:Setup()
+        if self.db.profile.enable then self.comms:BroadcastJoin() end
         self:PrintMessage("%s = %s", self.L["Enable"], tostring(self.db.profile.enable))
-        if self.db.profile.enable then self:Broadcast("JOIN", fmt("%s,%d", self.playerName, addon.release.int)) end
     elseif msg == "lead" then
-        self.cluster.lead = self.playerName
-        self:BroadcastLead(self.playerName)
-        self:PrintLead()
+        self.comms.cluster.lead = self.playerName
+        self.comms:BroadcastLead(self.playerName)
+        self.comms:PrintLead()
     elseif msg == "ignore" then
-        if UnitExists("target") then
+        local targetExists = UnitExists("target")
+        if not isSecret(targetExists) and targetExists then
             self:IgnoreTarget()
         else
             self:PrintMessage(self.L["ChatCommand"].Ignore.Target)
@@ -558,7 +140,7 @@ function addon:ChatCommand(cmd)
 
             self:PrintMessage(self.L["ChatCommand"].Queue.Clear, queued)
         elseif sub == 'process' or sub == 'send' then
-            self:ProcessQueuedNotifications()
+            self.comms:ProcessQueuedNotifications()
         else
             self:PrintMessage(self.L["ChatCommand"].Queue.Count, #self.session.Queue)
             local notification = nil
@@ -568,16 +150,12 @@ function addon:ChatCommand(cmd)
                 self:PrintMessage("%s - %s", notification.target, notification.ability)
             end
         end
-    elseif msg == "probe" then
-        self:ProbeForever()
-    elseif msg == "probe meter" then
-        self:ProbeDamageMeter()
     elseif msg == "sync" then
-        self:SyncBroadcast()
+        self.comms:SyncBroadcast()
     elseif "report" == string.sub(msg, 1, #"report") then
         local _, channel = strsplit(' ', msg)
 
-        self:ReportToChannel(channel)
+        self.comms:ReportToChannel(channel)
     elseif "flavor" == string.sub(msg, 1, #"flavor") then
         local _, sub = strsplit(' ', msg)
         if self.L["Notification"][sub] ~= nil then
@@ -615,73 +193,347 @@ function addon:ChatCommand(cmd)
     end
 end
 
-function addon:IsMaxRank(spellID, casterLevel, targetLevel)
-    -- UnitLevel(destName) returns 0 for non-party members
-    -- Ignore casts with larger than 10 level differences
-    if targetLevel >= 1 and targetLevel < casterLevel - 8 then return true end
+function addon:InitializeSession()
+    self.session = {
+        Queue = {},
+        Report = {},
+        UnsupportedComm = {},
+        PlayersNotified = {},
+        PlayerGroupsNotified = {},
+        announceTo = "self",
+        PlayerLevelCache = {}
+    }
 
-    local lookup_key = fmt('%s-%s', spellID, casterLevel)
+    if IsInRaid() then
+        self.session.announceTo = "raid"
+    elseif IsInGroup() then
+        self.session.announceTo = "party"
+    end
+end
 
-    if self.db.profile.isMaxRank[lookup_key] ~= nil and not self.db.profile.debug then
-        -- this as a boolean would only work for isMax == true where the 2nd argument is discarded
-        -- it fails for isMax == false in the caller because `nextRankLevel` would show up as nil
-        -- ClearCache should take care of old boolean entries if we up the version.
-        return unpack(self.db.profile.isMaxRank[lookup_key])
+function addon:ClearCache()
+    local count = self:CountCache(self.db.profile.announcedSpells)
+    local isMaxRankCount = self:CountCache(self.db.profile.isMaxRank)
+
+    self.db.profile.announcedSpells = {}
+    self.db.profile.isMaxRank = {}
+    self.db.profile.petOwnerCache = {}
+
+    self:InitializeSession()
+
+    self:PrintMessage(self.L["Cache"].Reset, count, isMaxRankCount)
+end
+
+function addon:CountCache(cache)
+    local count = 0
+    for _ in pairs(cache) do count = count + 1 end
+
+    return count
+end
+
+function addon:IgnoreTarget()
+    local guid = UnitGUID("target")
+    local name = UnitName("target")
+    if isSecret(guid) or not guid or isSecret(name) or not name then
+        self:PrintMessage(self.L["Utilities"].IgnorePlayer.Error)
+        return
     end
 
-    local abilityData = addon.AbilityData[spellID]
+    if self.db.profile.ignoredPlayers[guid] == nil then
+        self:PrintMessage(self.L["Utilities"].IgnorePlayer.Ignored, name)
+        self.db.profile.ignoredPlayers[guid] = name
+    else
+        self:PrintMessage(self.L["Utilities"].IgnorePlayer.Unignored, name)
+        self.db.profile.ignoredPlayers[guid] = nil
+    end
+end
 
-    local abilityGroupData = addon.AbilityGroups[abilityData["AbilityGroup"]]
+function addon:PrintHelp(subHelp)
+    if subHelp == 'advanced' then
+        self:PrintMessage("%s (%s)", self.L['Help']['advanced'], self.Version)
 
-    -- Vast majority of checks will be on lvl 70, check if highest available rank first
-    if spellID == abilityGroupData[#abilityGroupData] then
-        if self.db.profile.debug then self:PrintMessage("Caching max rank %s", lookup_key) end
+        self:PrintMessage('- %s (%s)|cffffffff: %s|r', 'debug', tostring(self.db.profile.debug), self.L['Help']['debug'])
 
-        self.db.profile.isMaxRank[lookup_key] = {true}
+        self:PrintMessage('- %s|cffffffff: %s|r', 'clear', self.L['Help']['clear'])
 
-        return true
+        self:PrintMessage('- %s|cffffffff: %s|r', 'ignore', self.L['Help']['ignore'])
+
+        self:PrintMessage('- %s|cffffffff: %s|r', 'queue', self.L['Help']['queue'])
+
+        self:PrintMessage('- %s|cffffffff: %s|r', 'queue clear', self.L['Help']['queue clear'])
+
+        self:PrintMessage('- %s|cffffffff: %s|r', 'queue process', self.L['Help']['queue process'])
+
+        self:PrintMessage('- %s|cffffffff: %s|r', 'reset', self.L['Help']['reset'])
+
+        self:PrintMessage('- %s|cffffffff: %s|r', 'sync', self.L['Help']['sync'])
+
+        return
     end
 
-    -- Above block guarantees there's another rank
-    local nextRankID = abilityGroupData[abilityData["Rank"] + 1]
+    self:PrintMessage("%s (%s)", self.L['Help']['title'], self.Version)
 
-    local nextRankData = addon.AbilityData[nextRankID]
+    self:PrintMessage('- %s (%s)|cffffffff: %s|r', 'enable', tostring(self.db.profile.enable), self.L['Help']['enable'])
 
-    -- Above logic assumes no ranks are excluded, breaks for Arcane Explosion at least
-    -- If rank not the index, find proper rank
-    if nextRankData == nil or (nextRankData.Rank ~= (abilityData.Rank + 1)) then
-        if self.db.profile.debug then
-            self:PrintMessage("Mismatching indices next rank (%d), performing search", abilityData["Rank"] + 1)
-        end
+    self:PrintMessage('- %s (%s)|cffffffff: %s|r', 'whisper', tostring(self.db.profile.whisper),
+                      self.L['Help']['whisper'])
 
-        for _, checkedSpellID in pairs(abilityGroupData) do
-            nextRankID = checkedSpellID
-            nextRankData = addon.AbilityData[checkedSpellID]
+    self:PrintMessage('- %s|cffffffff: %s|r', 'report [channel]', self.L['Help']['report [channel]'])
 
-            if (abilityData.Rank + 1) == nextRankData.Rank then
-                if self.db.profile.debug then
-                    self:PrintMessage("Found proper next rank (%d) for %s", nextRankData.Rank, nextRankID)
+    self:PrintMessage('- %s|cffffffff: %s|r', 'count', self.L['Help']['count'])
+
+    self:PrintMessage('- %s (%s)|cffffffff: %s|r', 'lead', self.comms.cluster.lead, self.L['Help']['lead'])
+
+    self:PrintMessage('- %s (%s)|cffffffff: %s|r', 'flavor', self.db.profile.notificationFlavor,
+                      self.L['Help']['flavor'])
+
+    self:PrintMessage('- %s|cffffffff: %s|r', 'flavor [option]', self.L['Help']['flavor [option]'])
+
+    self:PrintMessage('- %s|cffffffff: %s|r', 'advanced', self.L['Help']['advanced'])
+end
+
+function addon:PrintMessage(msg, ...) print(fmt(self.MessageFormat, self.L[addonName], fmt(msg, ...))) end
+
+function addon:SetNotificationFlavor(flavor)
+    if self.L["Notification"][flavor] ~= nil then
+        self.db.profile.notificationFlavor = flavor
+    else
+        self:PrintMessage(self.L["ChatCommand"].Flavor.Unavailable, flavor or '')
+        self.db.profile.notificationFlavor = "default"
+    end
+end
+
+function addon:UpgradeProfile()
+    if not self.db.profile.isMaxRank then self.db.profile.isMaxRank = {} end
+    if not self.db.profile.petOwnerCache then self.db.profile.petOwnerCache = {} end
+
+    if self.db:GetCurrentProfile() == "Default" then
+        self:PrintMessage("Old profile detected, resetting database")
+        self.db:ResetDB()
+    elseif self.db.profile.dbVersion ~= addon.Version and addon.Version ~= 'v0.0.0' then
+        self:PrintMessage(self.L["Utilities"].Upgrade)
+        self.db.profile.isLatestVersion = true
+        self:ClearCache()
+    end
+
+    for k, v in pairs(self.db.profile.ignoredPlayers) do
+        if v == true then self.db.profile.ignoredPlayers[k] = nil end
+    end
+end
+
+local function getProfileOption(info) return addon.db.profile[info[#info]] end
+
+local function setProfileOption(info, value) addon.db.profile[info[#info]] = value end
+
+function addon:BuildOptionsPanel()
+    local optionsWidth = 1.08
+
+    local optionsTable = {
+        type = "group",
+        name = function()
+            return fmt("%s - %s%s", self.L[addonName], addon.Version,
+                       self.db.profile.isLatestVersion and '' or (' - ' .. self.L["Utilities"]["Outdated"]))
+        end,
+        get = getProfileOption,
+        set = setProfileOption,
+        args = {
+            cacheCount = {
+                name = fmt(self.L["ChatCommand"].Count.Spells, self:CountCache(self.db.profile.announcedSpells)),
+                type = "description",
+                width = optionsWidth,
+                fontSize = "medium",
+                order = 0.1
+            },
+            ranksCached = {
+                name = fmt(self.L["ChatCommand"].Count.Ranks, self:CountCache(self.db.profile.isMaxRank)),
+                type = "description",
+                width = optionsWidth,
+                fontSize = "medium",
+                order = 0.2
+            },
+            generalHeader = {name = _G.GENERAL, type = "header", width = "full", order = 1.0},
+            enable = {
+                name = _G.ENABLE,
+                desc = self.L['Help']['enable'],
+                type = "toggle",
+                width = optionsWidth,
+                order = 1.1,
+                set = function(_, value)
+                    self.db.profile.enable = value
+                    self.parser:Setup()
+                    if value then self.comms:BroadcastJoin() end
+                end,
+                disabled = function() return not self.db.profile.isLatestVersion end
+            },
+            whisper = {
+                name = _G.WHISPER,
+                desc = self.L['Help']['whisper'],
+                type = "toggle",
+                width = optionsWidth,
+                order = 1.2,
+                disabled = function() return not self.db.profile.isLatestVersion end
+            },
+            whisperLanguage = {
+                name = "Whisper language",
+                type = "select",
+                width = optionsWidth,
+                order = 1.25,
+                disabled = function() return not self.db.profile.whisper end,
+                values = {auto = "Automatic", enUS = "English", frFR = "Français", ruRU = "Русский"}
+            },
+            onlyMaxLevel = {
+                name = "Max level only",
+                desc = fmt("Only notify level %d characters", addon.MaxLevel),
+                type = "toggle",
+                width = optionsWidth,
+                order = 1.3
+            },
+            quietMode = {
+                name = "Quiet Mode",
+                desc = "Reduce output to minimum",
+                type = "toggle",
+                width = optionsWidth,
+                order = 1.4
+            },
+            announceHeader = {name = "Announce", type = "header", width = "full", order = 2.0},
+            announce = {
+                name = _G.BNET_REPORT,
+                desc = self.L['Help']['report [channel]'],
+                type = "execute",
+                width = optionsWidth,
+                order = 2.1,
+                func = function() self.comms:ReportToChannel(self.session.announceTo) end
+            },
+            announceTo = {
+                name = _G.CHANNEL,
+                type = "select",
+                width = optionsWidth,
+                order = 2.2,
+                values = {
+                    ["self"] = "self",
+                    ["say"] = "say",
+                    ["party"] = "party",
+                    ["raid"] = "raid",
+                    ["guild"] = "guild"
+                },
+                get = function() return self.session.announceTo end,
+                set = function(_, value) self.session.announceTo = value end
+            },
+            actionBarsHeader = {name = _G.ACTIONBARS_LABEL, type = "header", width = "full", order = 2.3},
+            scanActionBars = {
+                name = self.L["Scan action bars"],
+                type = "toggle",
+                width = optionsWidth,
+                order = 2.4,
+                set = function(_, value)
+                    self.db.profile.scanActionBars = value
+                    self.actionBars:Setup(value)
                 end
-                break
-            end
-        end
-    end
+            },
+            notifyTrainerSpells = {
+                name = self.L["Notify about trainer spells"],
+                desc = self.L["List newly available trainer spells when you level up."],
+                type = "toggle",
+                width = optionsWidth,
+                order = 2.5
+            },
+            clusterHeader = {name = "Cluster", type = "header", width = "full", order = 3.0},
+            leader = {
+                name = function() return "Leader: " .. self.comms.cluster.lead end,
+                type = "description",
+                width = optionsWidth,
+                fontSize = "medium",
+                order = 3.1
+            },
+            takeLead = {
+                name = "Take lead",
+                desc = self.L['Help']['lead'],
+                type = "execute",
+                width = optionsWidth,
+                order = 3.2,
+                func = function()
+                    self.comms.cluster.lead = self.playerName
+                    self.comms:BroadcastLead(self.playerName)
+                end,
+                disabled = function() return self.playerName == self.comms.cluster.lead end
+            },
+            flavorHeader = {name = "Notification Flavor", type = "header", width = "full", order = 4.0},
+            notificationFlavor = {
+                name = "Flavors",
+                desc = self.L['Help']['flavor [option]'],
+                type = "select",
+                width = optionsWidth,
+                order = 4.1,
+                set = function(_, value) self:SetNotificationFlavor(value) end,
+                values = function()
+                    local p = {}
+                    for flavor, _ in pairs(self.L["Notification"]) do p[flavor] = flavor end
+                    return p
+                end
+            },
+            notificationFlavorExample = {
+                name = function()
+                    local flavor = self.db.profile.notificationFlavor
 
-    if nextRankData.Level == 0 then
-        if self.db.profile.debug then
-            self:PrintMessage("Failed to get next rank past %d, guessed %d", spellID, nextRankID)
-        end
-        return nil, -1
-    end
+                    if self.L["Notification"][flavor] and self.L["Notification"][flavor].Base ~= nil then
+                        return fmt('  ' .. self.L["Notification"][flavor].Base, '[Spell]', '9', '', '62')
+                    else
+                        return ''
+                    end
+                end,
+                type = "description",
+                width = optionsWidth * 2,
+                fontSize = "medium",
+                order = 4.2
+            },
+            ignoreHeader = {name = "Ignore", type = "header", width = "full", order = 5.0},
+            ignore = {
+                name = _G.IGNORE_PLAYER,
+                type = "execute",
+                desc = self.L['Help']['ignore'],
+                width = optionsWidth,
+                order = 5.1,
+                func = function()
+                    local targetExists = UnitExists("target")
+                    if not isSecret(targetExists) and targetExists then self:IgnoreTarget() end
+                end
+            },
+            ignoredPlayersList = {
+                name = "Ignored Players",
+                type = "select",
+                width = optionsWidth,
+                order = 5.2,
+                values = function()
+                    local p = {}
+                    for _, v in pairs(self.db.profile.ignoredPlayers) do p[v] = v end
+                    return p
+                end,
+                set = function(_, value) self.session.ignoredSelectedPlayer = value end,
+                get = function() return self.session.ignoredSelectedPlayer end,
+                disabled = function() return self:CountCache(self.db.profile.ignoredPlayers) == 0 end
+            },
+            removeIgnore = {
+                name = _G.IGNORE_REMOVE,
+                type = "execute",
+                width = optionsWidth,
+                order = 5.3,
+                func = function()
+                    for k, v in pairs(self.db.profile.ignoredPlayers) do
+                        if v == self.session.ignoredSelectedPlayer then
+                            self.db.profile.ignoredPlayers[k] = nil
+                            break
+                        end
+                    end
+                end,
+                disabled = function()
+                    return self:CountCache(self.db.profile.ignoredPlayers) == 0 or self.session.ignoredSelectedPlayer ==
+                               nil
+                end
+            }
 
-    local isMax = self:IsHighestAlertableRank(nextRankData.Level, casterLevel)
+        }
+    }
 
-    if self.db.profile.debug then
-        self:PrintMessage("Casted %d, next rank (%d) available at %d, isMax %s", spellID, nextRankID,
-                          nextRankData.Level, tostring(isMax))
-    end
-
-    self.db.profile.isMaxRank[lookup_key] = {isMax, nextRankData.Level}
-
-    return isMax, nextRankData.Level
+    addon.options = LibStub("AceConfigDialog-3.0"):AddToBlizOptions(self.L[addonName])
+    LibStub("AceConfig-3.0"):RegisterOptionsTable(self.L[addonName], optionsTable)
 end
